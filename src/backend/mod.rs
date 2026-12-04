@@ -2,13 +2,80 @@ use anyhow::{anyhow, Context, Result};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 
 use crate::config::VmConfig;
 use crate::control;
+use crate::log;
 use crate::settings::GlobalConfig;
 
+/// One `run` boots an extra ISO. Nothing is written back to the VM JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsoMode {
+    /// Installer. A guest reboot ends this run instead of returning to the ISO.
+    Install,
+    /// Rescue. A guest reboot boots this ISO again.
+    Rescue,
+}
+
+impl IsoMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IsoMode::Install => "install",
+            IsoMode::Rescue => "rescue",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsoBoot {
+    pub mode: IsoMode,
+    pub path: PathBuf,
+}
+
+impl IsoBoot {
+    pub fn prepare(mode: IsoMode, path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path)
+            .with_context(|| format!("ISO '{}' does not exist", path.display()))?;
+        if !meta.is_file() {
+            return Err(anyhow!("ISO '{}' is not a regular file", path.display()));
+        }
+        let path = fs::canonicalize(path)
+            .with_context(|| format!("Failed to resolve ISO '{}'", path.display()))?;
+        Ok(Self { mode, path })
+    }
+}
+
+pub fn iso_restart_ends_run(iso: Option<&IsoBoot>) -> bool {
+    iso.is_some_and(|spec| spec.mode == IsoMode::Install)
+}
+
+pub fn startup_message(backend: &str, config: &VmConfig, iso: Option<&IsoBoot>) -> String {
+    match iso {
+        Some(spec) => {
+            let policy = match spec.mode {
+                IsoMode::Install => "guest reboot ends this run",
+                IsoMode::Rescue => "guest reboot stays on this ISO",
+            };
+            format!(
+                "starting {backend} VM '{}' from ISO {} ({}; {policy})",
+                config.name,
+                spec.path.display(),
+                spec.mode.as_str()
+            )
+        }
+        None => format!("starting {backend} VM '{}'", config.name),
+    }
+}
+
+pub fn iso_install_ended(name: &str) {
+    log::info(format!(
+        "guest rebooted; ISO install of VM '{name}' ended. Start it again without --install to boot the disk"
+    ));
+}
+
 pub trait HypervisorBackend {
-    fn run(&self, config: &VmConfig, global: &GlobalConfig) -> Result<()>;
+    fn run(&self, config: &VmConfig, global: &GlobalConfig, iso: Option<&IsoBoot>) -> Result<()>;
     fn stop(&self, config: &VmConfig, global: &GlobalConfig) -> Result<()>;
     fn clean(&self, config: &VmConfig, global: &GlobalConfig) -> Result<()>;
 }
@@ -107,3 +174,29 @@ pub fn refuse_if_listening(global: &GlobalConfig, config: &VmConfig) -> Result<(
 
 pub mod ch;
 pub mod qemu;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_path_must_be_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!("mvmctl-iso-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("boot.iso");
+        fs::write(&file, b"iso").unwrap();
+
+        let spec = IsoBoot::prepare(IsoMode::Install, &file).unwrap();
+        assert_eq!(spec.mode, IsoMode::Install);
+        assert!(spec.path.is_absolute());
+        assert!(spec.path.ends_with("boot.iso"));
+
+        let rescue = IsoBoot::prepare(IsoMode::Rescue, &file).unwrap();
+        assert_eq!(rescue.mode, IsoMode::Rescue);
+        assert!(IsoBoot::prepare(IsoMode::Install, &dir).is_err());
+        assert!(IsoBoot::prepare(IsoMode::Rescue, &dir.join("missing.iso")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -10,10 +10,11 @@ use std::thread;
 use std::time::Duration;
 
 use crate::backend::{
-    ensure_runtime_dir, ignore_sigint, lock_writable_disks, refuse_if_listening, HypervisorBackend,
+    ensure_runtime_dir, ignore_sigint, iso_install_ended, iso_restart_ends_run,
+    lock_writable_disks, refuse_if_listening, startup_message, HypervisorBackend, IsoBoot, IsoMode,
     VmLock,
 };
-use crate::config::{BootMode, VmConfig};
+use crate::config::{BootMode, DiskConfig, VmConfig};
 use crate::control::{self, qmp_execute};
 use crate::log;
 use crate::network::NetworkManager;
@@ -77,16 +78,95 @@ fn ensure_uefi_vars(global: &GlobalConfig, config: &VmConfig) -> Result<(PathBuf
     Ok((code, vars))
 }
 
+fn qemu_disk_drive(disk: &DiskConfig, bootindex: Option<u32>) -> String {
+    let mut opts = vec![
+        format!("file={}", disk.path.display()),
+        format!("format={}", disk.format),
+        "if=virtio".to_string(),
+        format!("cache={}", disk.cache),
+        format!("aio={}", disk.aio),
+        format!("discard={}", disk.discard),
+    ];
+    if disk.readonly {
+        opts.push("readonly=on".to_string());
+    }
+    if let Some(index) = bootindex {
+        opts.push(format!("bootindex={index}"));
+    }
+    opts.join(",")
+}
+
+/// Disks, optional ISO, then firmware or direct kernel. An installer ISO is
+/// bootindex 1 so firmware tries it before the VM disks.
+fn qemu_boot_disk_args(
+    config: &VmConfig,
+    iso: Option<&IsoBoot>,
+    uefi: Option<(&Path, &Path)>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    for (idx, disk) in config.disks.iter().enumerate() {
+        let bootindex = iso.map(|_| 2 + idx as u32);
+        args.push("-drive".to_string());
+        args.push(qemu_disk_drive(disk, bootindex));
+    }
+    if let Some(spec) = iso {
+        // Without this, QEMU resets in-process and the installer boots the ISO again.
+        if spec.mode == IsoMode::Install {
+            args.push("-no-reboot".to_string());
+        }
+        args.push("-device".to_string());
+        args.push("ahci,id=mvmcd".to_string());
+        args.push("-drive".to_string());
+        args.push(format!(
+            "file={},format=raw,if=none,id=mvmcd0,media=cdrom,readonly=on",
+            spec.path.display()
+        ));
+        args.push("-device".to_string());
+        args.push("ide-cd,bus=mvmcd.0,drive=mvmcd0,bootindex=1".to_string());
+    }
+    match uefi {
+        Some((code, vars)) => {
+            args.push("-drive".to_string());
+            args.push(format!(
+                "if=pflash,format=raw,unit=0,file={},readonly=on",
+                code.display()
+            ));
+            args.push("-drive".to_string());
+            args.push(format!(
+                "if=pflash,format=raw,unit=1,file={}",
+                vars.display()
+            ));
+        }
+        None if iso.is_none() => {
+            if let Some(kernel) = &config.boot.kernel {
+                args.push("-kernel".to_string());
+                args.push(kernel.display().to_string());
+            }
+            if let Some(initrd) = &config.boot.initrd {
+                args.push("-initrd".to_string());
+                args.push(initrd.display().to_string());
+            }
+            if let Some(cmdline) = &config.boot.cmdline {
+                args.push("-append".to_string());
+                args.push(cmdline.clone());
+            }
+        }
+        None => {}
+    }
+    args
+}
+
 fn supervise_qemu(
     cmd: &mut Command,
     bin_path: &Path,
     config: &VmConfig,
     global: &GlobalConfig,
     tap_names: &[String],
+    iso: Option<&IsoBoot>,
 ) -> Result<()> {
     let mut restarts = Vec::new();
     loop {
-        log::info(format!("starting QEMU VM '{}'", config.name));
+        log::info(startup_message("QEMU", config, iso));
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn QEMU process '{}'", bin_path.display()))?;
@@ -129,6 +209,10 @@ fn supervise_qemu(
                 return Err(anyhow!("QEMU exited with {status}{suffix}"));
             }
             control::VmExit::Restart => {
+                if iso_restart_ends_run(iso) {
+                    iso_install_ended(&config.name);
+                    return Ok(());
+                }
                 control::note_restart(&mut restarts)
                     .with_context(|| format!("VM '{}' reset too often", config.name))?;
                 log::info(format!(
@@ -157,7 +241,7 @@ fn force_qemu_poweroff(sock: &Path, name: &str) -> Result<()> {
 }
 
 impl HypervisorBackend for QemuBackend {
-    fn run(&self, config: &VmConfig, global: &GlobalConfig) -> Result<()> {
+    fn run(&self, config: &VmConfig, global: &GlobalConfig, iso: Option<&IsoBoot>) -> Result<()> {
         ensure_runtime_dir(global)?;
         refuse_if_listening(global, config)?;
         let _vm_lock = VmLock::acquire(global, config)?;
@@ -205,45 +289,15 @@ impl HypervisorBackend for QemuBackend {
             }
         }
 
-        for disk in &config.disks {
-            let mut opts = vec![
-                format!("file={}", disk.path.display()),
-                format!("format={}", disk.format),
-                "if=virtio".to_string(),
-                format!("cache={}", disk.cache),
-                format!("aio={}", disk.aio),
-                format!("discard={}", disk.discard),
-            ];
-            if disk.readonly {
-                opts.push("readonly=on".to_string());
-            }
-            cmd.arg("-drive").arg(opts.join(","));
-        }
-
-        match config.boot.mode {
-            BootMode::Uefi => {
-                let (ovmf_code, ovmf_vars) = ensure_uefi_vars(global, config)?;
-                cmd.arg("-drive").arg(format!(
-                    "if=pflash,format=raw,unit=0,file={},readonly=on",
-                    ovmf_code.display()
-                ));
-                cmd.arg("-drive").arg(format!(
-                    "if=pflash,format=raw,unit=1,file={}",
-                    ovmf_vars.display()
-                ));
-            }
-            BootMode::Direct => {
-                if let Some(kernel) = &config.boot.kernel {
-                    cmd.arg("-kernel").arg(kernel);
-                }
-                if let Some(initrd) = &config.boot.initrd {
-                    cmd.arg("-initrd").arg(initrd);
-                }
-                if let Some(cmdline) = &config.boot.cmdline {
-                    cmd.arg("-append").arg(cmdline);
-                }
-            }
-        }
+        let uefi = if config.boot.mode == BootMode::Uefi {
+            Some(ensure_uefi_vars(global, config)?)
+        } else {
+            None
+        };
+        let uefi_ref = uefi
+            .as_ref()
+            .map(|(code, vars)| (code.as_path(), vars.as_path()));
+        cmd.args(qemu_boot_disk_args(config, iso, uefi_ref));
 
         if let Some(sp) = &config.spice {
             if sp.enable {
@@ -358,7 +412,7 @@ impl HypervisorBackend for QemuBackend {
             .filter(|net| net.mode == "bridge" || net.mode == "tap")
             .map(|net| net.interface_name.clone())
             .collect();
-        let result = supervise_qemu(&mut cmd, &bin_path, config, global, &tap_names);
+        let result = supervise_qemu(&mut cmd, &bin_path, config, global, &tap_names, iso);
         drop(disk_locks);
         result
     }
@@ -408,5 +462,101 @@ impl HypervisorBackend for QemuBackend {
             config.name
         ));
         NetworkManager::cleanup(global, config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vm() -> VmConfig {
+        serde_json::from_str(
+            r#"{
+                "name":"app",
+                "backend":"qemu",
+                "boot":{
+                    "mode":"direct",
+                    "kernel":"/tmp/vmlinuz",
+                    "initrd":"/tmp/initrd",
+                    "cmdline":"root=/dev/vda"
+                },
+                "disks":[{"path":"/tmp/disk.raw"},{"path":"/tmp/extra.raw"}]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    fn iso(mode: IsoMode) -> IsoBoot {
+        IsoBoot {
+            mode,
+            path: PathBuf::from("/tmp/install.iso"),
+        }
+    }
+
+    #[test]
+    fn direct_boot_without_iso_keeps_kernel_and_plain_drives() {
+        let args = qemu_boot_disk_args(&vm(), None, None);
+        assert_eq!(
+            args.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "-drive",
+                "file=/tmp/disk.raw,format=raw,if=virtio,cache=none,aio=io_uring,discard=unmap",
+                "-drive",
+                "file=/tmp/extra.raw,format=raw,if=virtio,cache=none,aio=io_uring,discard=unmap",
+                "-kernel",
+                "/tmp/vmlinuz",
+                "-initrd",
+                "/tmp/initrd",
+                "-append",
+                "root=/dev/vda",
+            ]
+        );
+    }
+
+    #[test]
+    fn install_iso_is_the_first_boot_device_and_drops_the_kernel() {
+        let spec = iso(IsoMode::Install);
+        let args = qemu_boot_disk_args(&vm(), Some(&spec), None);
+        assert!(args.iter().any(|arg| arg == "-no-reboot"));
+        assert!(args
+            .iter()
+            .any(|arg| arg == "ide-cd,bus=mvmcd.0,drive=mvmcd0,bootindex=1"));
+        assert!(args
+            .iter()
+            .any(|arg| { arg.contains("file=/tmp/install.iso") && arg.contains("media=cdrom") }));
+        assert!(args
+            .iter()
+            .any(|arg| arg.contains("file=/tmp/disk.raw") && arg.contains("bootindex=2")));
+        assert!(args
+            .iter()
+            .any(|arg| arg.contains("file=/tmp/extra.raw") && arg.contains("bootindex=3")));
+        assert!(!args
+            .iter()
+            .any(|arg| arg == "-kernel" || arg == "-initrd" || arg == "-append"));
+    }
+
+    #[test]
+    fn rescue_iso_still_reboots() {
+        let spec = iso(IsoMode::Rescue);
+        let args = qemu_boot_disk_args(&vm(), Some(&spec), None);
+        assert!(!args.iter().any(|arg| arg == "-no-reboot"));
+        assert!(args.iter().any(|arg| arg.contains("bootindex=1")));
+        assert!(!args.iter().any(|arg| arg == "-kernel"));
+    }
+
+    #[test]
+    fn uefi_without_iso_keeps_pflash_and_omits_bootindex() {
+        let args = qemu_boot_disk_args(
+            &vm(),
+            None,
+            Some((Path::new("/ovmf/code.fd"), Path::new("/ovmf/vars.fd"))),
+        );
+        assert!(args
+            .iter()
+            .any(|arg| arg.contains("if=pflash") && arg.contains("/ovmf/code.fd")));
+        assert!(args.iter().any(|arg| arg.contains("/ovmf/vars.fd")));
+        assert!(!args
+            .iter()
+            .any(|arg| arg.contains("bootindex") || arg == "-kernel"));
     }
 }

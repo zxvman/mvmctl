@@ -18,7 +18,7 @@ mod settings;
 
 use backend::ch::CloudHypervisorBackend;
 use backend::qemu::QemuBackend;
-use backend::HypervisorBackend;
+use backend::{HypervisorBackend, IsoBoot, IsoMode};
 use config::{BackendType, VmConfig};
 use generator::SystemdGenerator;
 use plan::ResolvedPlan;
@@ -71,6 +71,16 @@ enum Commands {
     Run {
         /// Path to JSON config file or VM name (searched in /usr/local/etc/mvmctl, then /etc/mvmctl)
         target: String,
+
+        /// Boot this run from an installer ISO. Configured disks stay attached.
+        /// A guest reboot ends the run; the next start uses the normal boot.
+        #[arg(long, value_name = "ISO", conflicts_with = "resume")]
+        install: Option<PathBuf>,
+
+        /// Boot this run from a rescue ISO. Configured disks stay attached.
+        /// A guest reboot boots this ISO again.
+        #[arg(long, value_name = "ISO", conflicts_with = "install")]
+        resume: Option<PathBuf>,
     },
 
     /// Gracefully stop a running MicroVM (used by systemd ExecStop)
@@ -212,10 +222,22 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Commands::Run { target }) => {
+        Some(Commands::Run {
+            target,
+            install,
+            resume,
+        }) => {
             let (_path, config) = load_vm_and_persist(&global, &target)?;
+            let iso = match (install, resume) {
+                (Some(path), None) => Some(IsoBoot::prepare(IsoMode::Install, &path)?),
+                (None, Some(path)) => Some(IsoBoot::prepare(IsoMode::Rescue, &path)?),
+                (None, None) => None,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("--install and --resume cannot be used together");
+                }
+            };
             let backend = get_backend(&config.backend);
-            backend.run(&config, &global)?;
+            backend.run(&config, &global, iso.as_ref())?;
         }
 
         Some(Commands::Stop { target }) => {
@@ -493,6 +515,20 @@ fn list_vms(global: &GlobalConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_and_resume_cannot_be_combined() {
+        let err = Cli::try_parse_from([
+            "mvmctl",
+            "run",
+            "app",
+            "--install",
+            "a.iso",
+            "--resume",
+            "b.iso",
+        ]);
+        assert!(err.is_err());
+    }
 
     #[test]
     fn version_strings_include_crate_and_git() {

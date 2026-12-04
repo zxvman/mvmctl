@@ -3,16 +3,16 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use crate::backend::{
-    ensure_runtime_dir, ignore_sigint, lock_writable_disks, refuse_if_listening, HypervisorBackend,
-    VmLock,
+    ensure_runtime_dir, ignore_sigint, iso_install_ended, iso_restart_ends_run,
+    lock_writable_disks, refuse_if_listening, startup_message, HypervisorBackend, IsoBoot, VmLock,
 };
-use crate::config::{BootMode, VmConfig};
+use crate::config::{BootMode, DiskConfig, VmConfig};
 use crate::control::{self, ch_request};
 use crate::log;
 use crate::network::NetworkManager;
@@ -45,16 +45,110 @@ impl CloudHypervisorBackend {
     }
 }
 
+fn ch_disk_option(global: &GlobalConfig, disk: &DiskConfig) -> String {
+    let mut parts = vec![
+        format!("path={}", disk.path.display()),
+        format!("direct={}", if disk.direct { "on" } else { "off" }),
+        format!("num_queues={}", global.cloud_hypervisor.disk_num_queues),
+        format!("queue_size={}", global.cloud_hypervisor.disk_queue_size),
+    ];
+    if global.cloud_hypervisor.pass_image_type {
+        parts.insert(1, format!("image_type={}", disk.format));
+    }
+    if disk.readonly {
+        parts.push("readonly=on".to_string());
+    }
+    parts.join(",")
+}
+
+/// ISO is not opened with `O_DIRECT`. Installers look at the first disk when
+/// firmware has no separate CD-ROM boot entry.
+fn ch_iso_option(global: &GlobalConfig, iso: &Path) -> String {
+    let mut parts = vec![
+        format!("path={}", iso.display()),
+        "readonly=on".to_string(),
+        "direct=off".to_string(),
+    ];
+    if global.cloud_hypervisor.pass_image_type {
+        parts.insert(1, "image_type=raw".to_string());
+    }
+    parts.join(",")
+}
+
+fn ch_boot_args(
+    global: &GlobalConfig,
+    config: &VmConfig,
+    iso: Option<&IsoBoot>,
+) -> Result<Vec<String>> {
+    if iso.is_some() {
+        let firmware = firmware_path(global, config).ok_or_else(|| {
+            anyhow!(
+                "ISO boot needs cloud-hypervisor firmware. Set boot.uefi_code or cloud_hypervisor.uefi_firmware"
+            )
+        })?;
+        return Ok(vec![
+            "--firmware".to_string(),
+            firmware.display().to_string(),
+        ]);
+    }
+    match config.boot.mode {
+        BootMode::Direct => {
+            let kernel =
+                config.boot.kernel.as_ref().ok_or_else(|| {
+                    anyhow!("Cloud-Hypervisor direct boot requires 'boot.kernel'")
+                })?;
+            let mut args = vec!["--kernel".to_string(), kernel.display().to_string()];
+            if let Some(initrd) = &config.boot.initrd {
+                args.push("--initramfs".to_string());
+                args.push(initrd.display().to_string());
+            }
+            let cmdline = config
+                .boot
+                .cmdline
+                .as_deref()
+                .unwrap_or(global.cloud_hypervisor.default_cmdline.as_str());
+            args.push("--cmdline".to_string());
+            args.push(cmdline.to_string());
+            Ok(args)
+        }
+        BootMode::Uefi => {
+            let firmware = firmware_path(global, config).ok_or_else(|| {
+                anyhow!(
+                    "Cloud-Hypervisor UEFI boot requires 'boot.uefi_code' or cloud_hypervisor.uefi_firmware"
+                )
+            })?;
+            Ok(vec![
+                "--firmware".to_string(),
+                firmware.display().to_string(),
+            ])
+        }
+    }
+}
+
+fn ch_disk_args(global: &GlobalConfig, config: &VmConfig, iso: Option<&Path>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(iso) = iso {
+        args.push("--disk".to_string());
+        args.push(ch_iso_option(global, iso));
+    }
+    for disk in &config.disks {
+        args.push("--disk".to_string());
+        args.push(ch_disk_option(global, disk));
+    }
+    args
+}
+
 fn supervise_ch(
     cmd: &mut Command,
     bin_path: &Path,
     config: &VmConfig,
     global: &GlobalConfig,
     tap_names: &[String],
+    iso: Option<&IsoBoot>,
 ) -> Result<()> {
     let mut restarts = Vec::new();
     loop {
-        log::info(format!("starting cloud-hypervisor VM '{}'", config.name));
+        log::info(startup_message("cloud-hypervisor", config, iso));
         let mut child = cmd.spawn().with_context(|| {
             format!("Failed to spawn Cloud-Hypervisor '{}'", bin_path.display())
         })?;
@@ -68,10 +162,13 @@ fn supervise_ch(
 
         let signal = Arc::new(Mutex::new(None));
         let reset_epoch = Arc::new(AtomicU64::new(0));
+        let install_reboot = Arc::new(AtomicBool::new(false));
+        let install = iso_restart_ends_run(iso);
         let pid = child.id();
         let reader = log::spawn_stderr_pump(child.stderr.take(), "cloud-hypervisor", {
             let signal = Arc::clone(&signal);
             let reset_epoch = Arc::clone(&reset_epoch);
+            let install_reboot = Arc::clone(&install_reboot);
             move |line| {
                 let arm_expiry = {
                     let mut state = signal.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -81,6 +178,15 @@ fn supervise_ch(
                     arm
                 };
                 if !arm_expiry {
+                    return;
+                }
+                if install {
+                    // The ISO is still attached, so an in-process reboot would
+                    // enter the installer again. Stop the VMM and end this run.
+                    install_reboot.store(true, Ordering::Relaxed);
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGTERM);
+                    }
                     return;
                 }
                 // A reset line that is not followed by the process exiting is an
@@ -104,11 +210,20 @@ fn supervise_ch(
         let status = child.wait().context("Cloud-Hypervisor process failed")?;
         let _ = reader.join();
         let last = *signal.lock().unwrap_or_else(|poison| poison.into_inner());
+        let install_ended = install_reboot.load(Ordering::Relaxed);
 
         match control::classify_ch_exit(last, status.success()) {
             control::VmExit::Stopped => return Ok(()),
+            control::VmExit::Failed if install_ended => {
+                iso_install_ended(&config.name);
+                return Ok(());
+            }
             control::VmExit::Failed => {
                 return Err(anyhow!("Cloud-Hypervisor exited with {status}"));
+            }
+            control::VmExit::Restart if install_ended || iso_restart_ends_run(iso) => {
+                iso_install_ended(&config.name);
+                return Ok(());
             }
             control::VmExit::Restart => {
                 control::note_restart(&mut restarts)
@@ -151,7 +266,7 @@ fn force_ch_poweroff(sock: &Path, name: &str) -> Result<()> {
 }
 
 impl HypervisorBackend for CloudHypervisorBackend {
-    fn run(&self, config: &VmConfig, global: &GlobalConfig) -> Result<()> {
+    fn run(&self, config: &VmConfig, global: &GlobalConfig, iso: Option<&IsoBoot>) -> Result<()> {
         ensure_runtime_dir(global)?;
         refuse_if_listening(global, config)?;
         let _vm_lock = VmLock::acquire(global, config)?;
@@ -168,51 +283,17 @@ impl HypervisorBackend for CloudHypervisorBackend {
         cmd.arg("--cpus").arg(format!("boot={}", config.cpus));
         cmd.arg("--memory").arg(format!("size={}", config.memory));
 
-        match config.boot.mode {
-            BootMode::Direct => {
-                let kernel = config.boot.kernel.as_ref().ok_or_else(|| {
-                    anyhow!("Cloud-Hypervisor direct boot requires 'boot.kernel'")
-                })?;
-                cmd.arg("--kernel").arg(kernel);
-                if let Some(initrd) = &config.boot.initrd {
-                    cmd.arg("--initramfs").arg(initrd);
-                }
-                let cmdline = config
-                    .boot
-                    .cmdline
-                    .as_deref()
-                    .unwrap_or(global.cloud_hypervisor.default_cmdline.as_str());
-                cmd.arg("--cmdline").arg(cmdline);
-            }
-            BootMode::Uefi => {
-                let firmware = firmware_path(global, config).ok_or_else(|| {
-                    anyhow!(
-                        "Cloud-Hypervisor UEFI boot requires 'boot.uefi_code' or cloud_hypervisor.uefi_firmware"
-                    )
-                })?;
-                cmd.arg("--firmware").arg(firmware);
-            }
-        }
+        cmd.args(ch_boot_args(global, config, iso)?);
 
         let api_socket = global.control_socket(&config.backend, &config.name);
         cmd.arg("--api-socket")
             .arg(format!("path={}", api_socket.display()));
 
-        for disk in &config.disks {
-            let mut parts = vec![
-                format!("path={}", disk.path.display()),
-                format!("direct={}", if disk.direct { "on" } else { "off" }),
-                format!("num_queues={}", global.cloud_hypervisor.disk_num_queues),
-                format!("queue_size={}", global.cloud_hypervisor.disk_queue_size),
-            ];
-            if global.cloud_hypervisor.pass_image_type {
-                parts.insert(1, format!("image_type={}", disk.format));
-            }
-            if disk.readonly {
-                parts.push("readonly=on".to_string());
-            }
-            cmd.arg("--disk").arg(parts.join(","));
-        }
+        cmd.args(ch_disk_args(
+            global,
+            config,
+            iso.map(|spec| spec.path.as_path()),
+        ));
 
         match settings::resolve_serial(global, config)? {
             SerialTarget::None => {
@@ -296,7 +377,7 @@ impl HypervisorBackend for CloudHypervisorBackend {
             .filter(|net| net.mode == "bridge" || net.mode == "tap")
             .map(|net| net.interface_name.clone())
             .collect();
-        supervise_ch(&mut cmd, &bin_path, config, global, &tap_names)
+        supervise_ch(&mut cmd, &bin_path, config, global, &tap_names, iso)
     }
 
     fn stop(&self, config: &VmConfig, global: &GlobalConfig) -> Result<()> {
@@ -349,5 +430,95 @@ impl HypervisorBackend for CloudHypervisorBackend {
             config.name
         ));
         NetworkManager::cleanup(global, config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::IsoMode;
+    use crate::settings::GlobalConfig;
+
+    fn vm() -> VmConfig {
+        serde_json::from_str(
+            r#"{
+                "name":"app",
+                "backend":"cloud-hypervisor",
+                "boot":{
+                    "mode":"direct",
+                    "kernel":"/tmp/vmlinuz",
+                    "initrd":"/tmp/initrd",
+                    "cmdline":"console=ttyS0 root=/dev/vda"
+                },
+                "disks":[{"path":"/tmp/disk.raw"}]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    fn iso(mode: IsoMode) -> IsoBoot {
+        IsoBoot {
+            mode,
+            path: PathBuf::from("/tmp/install.iso"),
+        }
+    }
+
+    #[test]
+    fn direct_boot_without_iso_keeps_kernel_and_disk() {
+        let global = GlobalConfig::default();
+        let boot = ch_boot_args(&global, &vm(), None).unwrap();
+        assert_eq!(
+            boot,
+            vec![
+                "--kernel",
+                "/tmp/vmlinuz",
+                "--initramfs",
+                "/tmp/initrd",
+                "--cmdline",
+                "console=ttyS0 root=/dev/vda",
+            ]
+        );
+        assert_eq!(
+            ch_disk_args(&global, &vm(), None),
+            vec![
+                "--disk",
+                "path=/tmp/disk.raw,image_type=raw,direct=on,num_queues=2,queue_size=256",
+            ]
+        );
+    }
+
+    #[test]
+    fn iso_boot_uses_firmware_and_puts_the_iso_first() {
+        let mut global = GlobalConfig::default();
+        global.cloud_hypervisor.uefi_firmware = Some(PathBuf::from("/fw/CLOUDHV.fd"));
+        let spec = iso(IsoMode::Install);
+        assert_eq!(
+            ch_boot_args(&global, &vm(), Some(&spec)).unwrap(),
+            vec!["--firmware", "/fw/CLOUDHV.fd"]
+        );
+        assert_eq!(
+            ch_disk_args(&global, &vm(), Some(spec.path.as_path())),
+            vec![
+                "--disk",
+                "path=/tmp/install.iso,image_type=raw,readonly=on,direct=off",
+                "--disk",
+                "path=/tmp/disk.raw,image_type=raw,direct=on,num_queues=2,queue_size=256",
+            ]
+        );
+    }
+
+    #[test]
+    fn iso_boot_without_firmware_is_rejected() {
+        let err =
+            ch_boot_args(&GlobalConfig::default(), &vm(), Some(&iso(IsoMode::Rescue))).unwrap_err();
+        assert!(err.to_string().contains("firmware"));
+    }
+
+    #[test]
+    fn iso_omits_image_type_when_disabled() {
+        let mut global = GlobalConfig::default();
+        global.cloud_hypervisor.pass_image_type = false;
+        let args = ch_disk_args(&global, &vm(), Some(Path::new("/tmp/install.iso")));
+        assert_eq!(args[1], "path=/tmp/install.iso,readonly=on,direct=off");
     }
 }

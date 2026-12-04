@@ -56,7 +56,7 @@
   - 自动管理接口命名规范（`qu-<name>` / `ch-<name>`），单/多网卡索引自动分配。
   - 关机后自动回收虚拟网络设备，防止网络接口泄漏。
 - **全生命周期自洽**：
-  - `run`：前台拉起执行（对接 systemd `ExecStart`）。客户机在虚拟机内重启时，`mvmctl` 保持运行；若 QEMU 或 cloud-hypervisor 因重置退出，则在原进程里重新拉起。客户机关机后以状态 0 退出，`systemctl status` 显示 inactive (dead)。`systemctl status` 只表示这个进程在不在，客户机 running/paused 仍看 `mvmctl list`。
+  - `run`：前台拉起执行（对接 systemd `ExecStart`）。客户机在虚拟机内重启时，`mvmctl` 保持运行；若 QEMU 或 cloud-hypervisor 因重置退出，则在原进程里重新拉起。客户机关机后以状态 0 退出，`systemctl status` 显示 inactive (dead)。`systemctl status` 只表示这个进程在不在，客户机 running/paused 仍看 `mvmctl list`。`run --install ISO` 和 `run --resume ISO` 只影响这一次启动：额外挂上光盘并从光盘引导，不改 JSON。
   - `stop`：先通过 QMP / HTTP API 发 ACPI 关机。超时后强制断电（QEMU `quit`，cloud-hypervisor 先 `vm.shutdown` 再 `vmm.shutdown`）。仍未退出则返回失败，由 systemd `TimeoutStopSec` 发送 SIGKILL。
   - `clean`：自动清理网络设备与残留 Unix Socket（对接 systemd `ExecStopPost`）。
   - `list`：快速查看所有虚拟机的硬件配置、开机自启状态与当前运行状态。
@@ -384,6 +384,20 @@ sudo mvmctl stop rhel
 # 清理遗留设备与套接字
 sudo mvmctl clean rhel
 ```
+
+### 6. 从 ISO 安装或救援
+
+这一次 `run` 额外挂上一张 ISO，并从它启动。JSON 里的磁盘仍然挂着，配置文件不会被改写。systemd 单元不会带上这两个参数。
+
+```bash
+sudo mvmctl run rocky --install /path/to/Rocky.iso
+sudo mvmctl run rocky --resume /path/to/Rocky.iso
+```
+
+- `--install`：安装。QEMU 加 `-no-reboot`。客户机一重启，这次 `run` 就结束。接着执行不带参数的 `mvmctl run`（或 `systemctl start`）才按原来的引导进入磁盘。
+- `--resume`：救援。客户机重启后仍从这张 ISO 启动，直到这个 `mvmctl run` 被停掉。
+- QEMU 把 ISO 做成 AHCI 光驱，`bootindex` 排在磁盘前面。这次若原来是直接内核引导，则不传 `-kernel`、`-initrd`、`-append`。UEFI 虚拟机仍用原来的 OVMF。
+- cloud-hypervisor 没有光驱。ISO 作为只读磁盘排在系统盘前面，这次改为固件启动。需要 `boot.uefi_code` 或全局的 `cloud_hypervisor.uefi_firmware`。客户机若在进程内重启，mvmctl 会结束 cloud-hypervisor，避免又进安装盘。
 
 ---
 
